@@ -163,8 +163,8 @@ impl Proxy {
                 Ok(ips) => ips,
                 Err(e) if e.is::<NxDomain>() => return Err(e),
                 Err(e) => {
-                    // DoH tamamen erişilemezse son çare sistem DNS'i
-                    self.stats.log("warn", format!("DoH ile çözülemedi ({n}): {e:#}"));
+                    // DNS sağlayıcıları erişilemezse son çare sistem DNS'i
+                    self.stats.log("warn", format!("DNS sağlayıcılarıyla çözülemedi ({n}): {e:#}"));
                     tokio::net::lookup_host((n.as_str(), t.port))
                         .await
                         .context("sistem DNS'i de çözemedi")?

@@ -206,6 +206,12 @@ async fn run_test(app: AppHandle) -> Result<TestReport, String> {
         (Some(e), false) => s.log("error", format!("Test başarısız: {e}")),
         (None, false) => s.log("error", "Test başarısız"),
     }
+    for provider in &r.providers {
+        s.log(
+            if provider.ok { "info" } else { "warn" },
+            format!("DNS {} · {} ms · {}", provider.name, provider.ms, provider.detail),
+        );
+    }
     Ok(r)
 }
 

@@ -8,7 +8,8 @@ masaüstü uygulaması. Windows ve Linux'ta çalışır, **yönetici izni isteme
 - Bilgisayarında yalnızca `127.0.0.1` üzerinde dinleyen bir proxy açar.
 - Discord'u bu proxy'yi kullanacak şekilde başlatır (`--proxy-server`).
 - Alan adlarını operatörün DNS'i yerine **DNS-over-HTTPS** ile çözer
-  (Cloudflare, olmazsa Google).
+  (Cloudflare ve Google). DoH çalışmazsa Yandex DNS, UDP 1253 üzerinden
+  şifresiz yedek olarak kullanılır.
 - HTTPS bağlantısının ilk paketini (TLS ClientHello) alan adının ortasından
   iki TLS kaydına böler. Sunucu bunu sorunsuz birleştirir; kayıtları
   birleştirmeyen DPI ise hangi siteye gidildiğini göremez.
@@ -35,8 +36,8 @@ pencere açılmazsa Microsoft'un "WebView2 Runtime" paketini kur.
 
 ### Linux
 
-- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.2.0_amd64.deb`
-- **Diğer dağıtımlar:** `Kopru_0.2.0_amd64.AppImage` dosyasını çalıştırılabilir
+- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.3.0_amd64.deb`
+- **Diğer dağıtımlar:** `Kopru_0.3.0_amd64.AppImage` dosyasını çalıştırılabilir
   yap (`chmod +x`) ve aç.
 
 Discord'un paket, Flatpak, Snap ya da tar.gz sürümü desteklenir. Discord'u
@@ -57,8 +58,10 @@ kalması için Köprü açık olmalı.**
 | Köprüden çıkınca Discord'u da kapat | Köprü olmadan Discord bağlanamayacağı için ikisini birlikte kapatır. |
 
 **Bağlantı testi** düğmesi DNS'in ve Discord sunucularına erişimin çalışıp
-çalışmadığını gösterir. Sorun olursa **Kayıtlar** bölümündeki satırları
-paylaş.
+çalışmadığını gösterir. Sorun olduğunda veya UDP yedeği kullanıldığında
+sağlayıcıların sonuçlarını da gösterir. Sertifika hatalarında, okunabiliyorsa
+sertifikayı verenin adı görünür. **Kayıtlar** bölümünden bu satırları
+paylaşabilirsin.
 
 ## Bilinen sınırlar
 

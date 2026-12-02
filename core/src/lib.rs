@@ -3,6 +3,7 @@ pub mod discord;
 pub mod doh;
 pub mod install;
 pub mod proxy;
+pub mod tls;
 
 use std::time::{Duration, Instant};
 
@@ -13,24 +14,12 @@ pub fn init_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Her platformda aynı davranan TLS ayarı: rustls'in kendi doğrulayıcısı ve
-/// gömülü Mozilla kök sertifikaları. (İşletim sisteminin doğrulayıcısı
-/// Windows'ta IP adresiyle bağlanılan DoH sunucularını reddedebiliyor.)
+/// Köprünün kendi HTTPS istekleri için TLS ayarı (bkz. `tls` modülü).
 pub fn tls_config() -> rustls::ClientConfig {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS sürümleri")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    cfg
+    tls::client_config()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct TestReport {
     pub dns_ok: bool,
     pub dns_ms: u64,
@@ -38,9 +27,11 @@ pub struct TestReport {
     pub https_ok: bool,
     pub https_ms: u64,
     pub error: Option<String>,
+    /// Sorun varsa: her DNS sağlayıcısının ayrı sonucu
+    pub providers: Vec<doh::ProviderCheck>,
 }
 
-/// discord.com'u DoH ile çözer ve köprü üzerinden Discord API'sine istek atar.
+/// discord.com'u köprünün DNS çözümleyicisiyle çözer ve köprü üzerinden Discord API'sine istek atar.
 pub async fn self_test(proxy: &proxy::Proxy) -> TestReport {
     let mut r = TestReport {
         dns_ok: false,
@@ -49,11 +40,12 @@ pub async fn self_test(proxy: &proxy::Proxy) -> TestReport {
         https_ok: false,
         https_ms: 0,
         error: None,
+        providers: Vec::new(),
     };
     let t = Instant::now();
     match proxy.doh.resolve("discord.com").await {
         Ok(_) => r.dns_ok = true,
-        Err(e) => r.error = Some(format!("DNS: {e:#}")),
+        Err(e) => r.error = Some(format!("DNS: {e}")),
     }
     r.dns_ms = t.elapsed().as_millis() as u64;
     r.dns_provider = proxy.doh.provider_name().to_string();
@@ -62,10 +54,16 @@ pub async fn self_test(proxy: &proxy::Proxy) -> TestReport {
     let res = async {
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config())
-            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy.port))?)
+            .proxy(reqwest::Proxy::all(format!(
+                "http://127.0.0.1:{}",
+                proxy.port
+            ))?)
             .timeout(Duration::from_secs(12))
             .build()?;
-        let resp = client.get("https://discord.com/api/v9/gateway").send().await?;
+        let resp = client
+            .get("https://discord.com/api/v9/gateway")
+            .send()
+            .await?;
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() || !body.contains("gateway") {
@@ -78,12 +76,16 @@ pub async fn self_test(proxy: &proxy::Proxy) -> TestReport {
     match res {
         Ok(()) => r.https_ok = true,
         Err(e) => {
-            let msg = format!("HTTPS: {e:#}");
+            let msg = format!("Discord: {}", doh::short_error(&e));
             r.error = Some(match r.error.take() {
                 Some(prev) => format!("{prev}; {msg}"),
                 None => msg,
             })
         }
+    }
+
+    if !r.dns_ok || !r.https_ok || proxy.doh.using_udp() {
+        r.providers = proxy.doh.check_all("discord.com").await;
     }
     r
 }

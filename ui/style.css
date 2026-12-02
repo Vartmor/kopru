@@ -58,7 +58,7 @@ p { margin: 0; }
 .btn.link:hover { color: var(--bad); }
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
-.test { font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--btn); }
+.test { font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--btn); white-space: pre-wrap; overflow-wrap: anywhere; }
 .test.ok { color: var(--ok); }
 .test.bad { color: var(--bad); }
 .message { font-size: 13px; color: var(--bad); }

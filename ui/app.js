@@ -173,9 +173,16 @@ $("test").addEventListener("click", async () => {
   try {
     const r = await invoke("run_test");
     const mark = (ok) => (ok ? "✓" : "✗");
-    out.textContent = `DNS ${mark(r.dns_ok)} ${r.dns_ms} ms (${r.dns_provider}) · Discord ${mark(r.https_ok)} ${r.https_ms} ms`
-      + (r.error ? `\n${r.error}` : "");
-    out.className = `test ${r.https_ok ? "ok" : "bad"}`;
+    const provider = r.dns_ok ? ` (${r.dns_provider})` : "";
+    const lines = [
+      `DNS ${mark(r.dns_ok)} ${r.dns_ms} ms${provider} · Discord ${mark(r.https_ok)} ${r.https_ms} ms`,
+    ];
+    if (r.error) lines.push(r.error);
+    for (const { name, ok, ms, detail } of r.providers) {
+      lines.push(`${mark(ok)} ${name} · ${ms} ms · ${detail}`);
+    }
+    out.textContent = lines.join("\n");
+    out.className = `test ${r.dns_ok && r.https_ok ? "ok" : "bad"}`;
   } catch (e) {
     out.textContent = String(e);
     out.className = "test bad";

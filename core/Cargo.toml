@@ -14,3 +14,8 @@ serde_json = "1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 anyhow = "1"
 webpki-roots = "1"
+rustls-platform-verifier = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+x509-parser = "0.18"
+futures-util = "0.3"
+getrandom = "0.4"
