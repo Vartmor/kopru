@@ -3,6 +3,8 @@
 
 mod autostart;
 mod settings;
+#[cfg(windows)]
+mod updater;
 #[cfg(not(windows))]
 mod shortcut;
 
@@ -39,6 +41,8 @@ struct Shared {
     action: tokio::sync::Mutex<()>,
     test: tokio::sync::Mutex<()>,
     report: Mutex<Option<TestReport>>,
+    #[cfg(windows)]
+    updater: updater::Updater,
 }
 
 impl Shared {
@@ -87,13 +91,24 @@ fn get_status(s: State<'_, Shared>) -> Status {
         working: s.action.try_lock().is_err(),
         checking: s.test.try_lock().is_err(),
         report: s.report.lock().unwrap().clone(),
-        log: st.recent_log(60),
+        log: st.recent_log(160),
     }
 }
 
 fn launch_discord(s: &Shared) -> Result<(), String> {
     let inst = discord::find().ok_or("Discord kurulu değil. Paneldeki “Discord'u indir ve kur” düğmesini kullan.")?;
-    discord::launch(&inst, s.proxy.port).map_err(|e| format!("{e:#}"))?;
+    #[cfg(windows)]
+    {
+        s.updater.activate(inst.update_profile()).map_err(|e| format!("{e:#}"))?;
+        s.log("info", "Discord güncellemeleri bu oturumda Köprü üzerinden aktarılacak");
+    }
+    if let Err(error) = discord::launch(&inst, s.proxy.port, s.proxy.stats.clone()) {
+        #[cfg(windows)]
+        if let Err(restore) = s.updater.restore(inst.update_profile()) {
+            s.log("warn", format!("{restore:#}"));
+        }
+        return Err(format!("{error:#}"));
+    }
     s.log("info", format!("{} başlatma isteği köprü üzerinden gönderildi", inst.kind));
     Ok(())
 }
@@ -195,6 +210,10 @@ async fn close_discord(app: AppHandle) -> Result<(), String> {
         if matches!(r, Ok(n) if n > 0) {
             s.log("info", "Discord kapatıldı");
         }
+        #[cfg(windows)]
+        if r.is_ok() {
+            s.updater.restore_all(&s.proxy);
+        }
         refresh_discord_state(&s);
         r.map(|_| ())
     })
@@ -208,8 +227,12 @@ async fn install_discord(app: AppHandle) -> Result<(), String> {
     let s = app.state::<Shared>();
     let _action = s.action.try_lock().map_err(|_| "Discord işlemi sürüyor")?;
     require_connection(&s).await?;
+    #[cfg(windows)]
+    s.updater.activate("discord").map_err(|e| format!("{e:#}"))?;
     s.log("info", "Discord köprü üzerinden indiriliyor");
     if let Err(e) = install::install(s.proxy.port, &s.install).await {
+        #[cfg(windows)]
+        s.updater.restore_all(&s.proxy);
         let msg = format!("Discord kurulamadı: {e:#}");
         s.log("error", msg.clone());
         return Err(msg);
@@ -273,11 +296,18 @@ fn quit_app(app: AppHandle) {
 }
 
 fn quit(app: AppHandle) {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn(async move {
         let s = app.state::<Shared>();
-        if s.settings.lock().unwrap().close_discord_on_exit {
-            let _ = discord::close();
-        }
+        let _action = s.action.lock().await;
+        let handle = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let s = handle.state::<Shared>();
+            if s.settings.lock().unwrap().close_discord_on_exit {
+                let _ = discord::close();
+            }
+            #[cfg(windows)]
+            s.updater.restore_all(&s.proxy);
+        }).await;
         app.exit(0);
     });
 }
@@ -408,6 +438,13 @@ fn main() {
 
             let proxy = tauri::async_runtime::block_on(Proxy::start(DEFAULT_PORT))
                 .map_err(|e| format!("köprü başlatılamadı: {e:#}"))?;
+            #[cfg(windows)]
+            let updater = tauri::async_runtime::block_on(updater::Updater::start(&proxy, &config_dir))?;
+            #[cfg(windows)]
+            let restored = updater.restore_all(&proxy);
+            #[cfg(not(windows))]
+            let restored = false;
+            let auto_fix = settings.auto_fix;
             app.manage(Shared {
                 proxy,
                 settings: Mutex::new(settings),
@@ -417,6 +454,8 @@ fn main() {
                 action: Default::default(),
                 test: Default::default(),
                 report: Default::default(),
+                #[cfg(windows)]
+                updater,
             });
 
             build_tray(app)?;
@@ -434,6 +473,8 @@ fn main() {
                 if st.installed.is_none() {
                     handle.state::<Shared>().log("info", "Discord kurulu değil");
                     show_main(&handle);
+                } else if restored && st.running && st.proxied && auto_fix {
+                    launch_from_background(handle, true).await;
                 } else if open_flag || (launch_on_start && !st.running) {
                     launch_from_background(handle, st.running && !st.proxied).await;
                 } else if st.running && st.proxied {

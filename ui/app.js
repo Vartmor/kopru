@@ -104,8 +104,9 @@ function render(s) {
 
   write("version", `v${s.version}`);
   write("stats", `${s.total} bağlantı · ${s.failed} hata`);
+  $("copy-log").disabled = s.log.length === 0;
   write("footer-info", `127.0.0.1:${s.port} · ${s.doh}`);
-  const key = s.log.length ? `${s.log.length}:${s.log.at(-1).ts}` : "0";
+  const key = s.log.length ? `${s.log.length}:${s.log.at(-1).ts}:${s.log.at(-1).msg}` : "0";
   if (key !== lastLogKey) {
     lastLogKey = key;
     const pre = $("log");
@@ -153,6 +154,27 @@ async function run(command) {
 $("primary").addEventListener("click", () => run(primaryAction));
 $("close").addEventListener("click", () => run("close_discord"));
 $("test").addEventListener("click", () => run("run_test"));
+$("copy-log").addEventListener("click", async () => {
+  const log = $("log");
+  const text = Array.from(log.children, (line) => line.textContent).join("\n");
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    write("copy-result", "Kopyalandı");
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(log);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (document.execCommand("copy")) {
+      selection.removeAllRanges();
+      write("copy-result", "Kopyalandı");
+    } else {
+      write("copy-result", "Kayıtlar seçildi. Ctrl+C ile kopyala.");
+    }
+  }
+});
 $("quit").addEventListener("click", () => invoke("quit_app"));
 
 for (const box of document.querySelectorAll("input[data-key]")) {

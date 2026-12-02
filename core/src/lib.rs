@@ -4,6 +4,8 @@ pub mod doh;
 pub mod install;
 pub mod proxy;
 pub mod tls;
+pub mod update_relay;
+pub mod update_profile;
 
 use std::time::{Duration, Instant};
 

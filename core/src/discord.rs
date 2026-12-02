@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use crate::proxy::Stats;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -43,6 +46,17 @@ pub struct DiscordState {
     pub running: bool,
     /// Ana süreç bu köprünün adresiyle mi başlatılmış
     pub proxied: bool,
+}
+
+#[cfg(windows)]
+impl Install {
+    pub fn update_profile(&self) -> &'static str {
+        match self.launcher {
+            Launcher::Squirrel { exe: "DiscordPTB.exe", .. } => "discordptb",
+            Launcher::Squirrel { exe: "DiscordCanary.exe", .. } => "discordcanary",
+            _ => "discord",
+        }
+    }
 }
 
 pub fn proxy_arg(port: u16) -> String {
@@ -142,7 +156,7 @@ fn current_windows_exe(root: &Path, exe: &str) -> Option<PathBuf> {
 
 /// Discord'u köprüyle başlatır. Zaten açıksa Discord kendi tek-kopya
 /// kilidiyle var olan pencereyi öne getirir.
-pub fn launch(inst: &Install, port: u16) -> Result<()> {
+pub fn launch(inst: &Install, port: u16, stats: Arc<Stats>) -> Result<()> {
     let arg = proxy_arg(port);
     let hp = http_proxy(port);
     let cmd = match &inst.launcher {
@@ -171,24 +185,80 @@ pub fn launch(inst: &Install, port: u16) -> Result<()> {
                 if let Some(dir) = path.parent() {
                     command.current_dir(dir);
                 }
-                return launch_command(command, port, &inst.kind);
+                return launch_command(command, port, &inst.kind, stats);
             }
             let mut c = Command::new(update);
             c.arg("--processStart").arg(exe).arg("--process-start-args").arg(&arg);
             c
         }
     };
-    launch_command(cmd, port, &inst.kind)
+    launch_command(cmd, port, &inst.kind, stats)
 }
 
-fn launch_command(mut cmd: Command, port: u16, kind: &str) -> Result<()> {
+fn launch_command(mut cmd: Command, port: u16, kind: &str, stats: Arc<Stats>) -> Result<()> {
     configure_proxy_env(&mut cmd, port);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null());
+    if cfg!(windows) {
+        cmd.env("RUST_LOG", "info").stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     detach(&mut cmd);
-    cmd.spawn().with_context(|| format!("Discord başlatılamadı ({kind})"))?;
+    let mut child = cmd.spawn().with_context(|| format!("Discord başlatılamadı ({kind})"))?;
+    if let Some(stdout) = child.stdout.take() {
+        read_updater_output(stdout, stats.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        read_updater_output(stderr, stats);
+    }
     Ok(())
+}
+
+fn read_updater_output(reader: impl std::io::Read + Send + 'static, stats: Arc<Stats>) {
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        let mut previous = None;
+        for line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+            if let Some((level, message)) = updater_message(&String::from_utf8_lossy(&line)) {
+                if previous != Some(message) {
+                    stats.log(level, message);
+                    previous = Some(message);
+                }
+            }
+        }
+    });
+}
+
+fn updater_message(line: &str) -> Option<(&'static str, &'static str)> {
+    if line.contains("ERROR [updater_client]") || line.contains("updater") && line.contains("(network_error)") {
+        let lower = line.to_ascii_lowercase();
+        let message = if lower.contains("11002") || lower.contains("dns error") {
+            "Discord güncelleyicisi DNS adresini çözemedi"
+        } else if lower.contains("certificate") || lower.contains("cert_chain_failed") {
+            "Discord güncelleyicisi sertifikayı reddetti"
+        } else if lower.contains("timed out") || lower.contains("10060") || lower.contains("timeout") {
+            "Discord güncelleyicisinin bağlantısı zaman aşımına uğradı"
+        } else if lower.contains("permission denied") || lower.contains("access is denied") || lower.contains("storage_error") {
+            "Discord güncelleyicisi paketi diske uygulayamadı"
+        } else {
+            "Discord güncelleyicisi bir istek hatası bildirdi"
+        };
+        return Some(("error", message));
+    }
+    if !line.contains("onStateUpdate:") {
+        return None;
+    }
+    if line.contains("checking-for-updates") {
+        Some(("info", "Discord güncellemeleri kontrol ediyor"))
+    } else if line.contains("downloading-update") {
+        Some(("info", "Discord güncellemesi indiriliyor"))
+    } else if line.contains("installing-update") {
+        Some(("info", "Discord güncellemeyi kuruyor"))
+    } else if line.contains("update-failure") {
+        Some(("warn", "Discord güncellemesi başarısız oldu, yeniden denenecek"))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn configure_proxy_env(cmd: &mut Command, port: u16) {
@@ -313,6 +383,13 @@ pub fn close() -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_diagnostics_keep_the_error_without_exposing_install_identifiers() {
+        let line = "ERROR [updater_client] https://updates.discord.com/?install_id=secret dns error 11002";
+        assert_eq!(updater_message(line), Some(("error", "Discord güncelleyicisi DNS adresini çözemedi")));
+        assert_eq!(updater_message("12:40 onStateUpdate: {\"status\":\"update-failure\"}"), Some(("warn", "Discord güncellemesi başarısız oldu, yeniden denenecek")));
+    }
 
     #[test]
     fn windows_executable_uses_latest_complete_version() {

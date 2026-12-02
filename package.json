@@ -1,7 +1,7 @@
 {
   "name": "kopru",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Discord için yerel DPI atlatma köprüsü",
   "scripts": {
     "tauri": "tauri",

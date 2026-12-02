@@ -94,3 +94,5 @@ h2 { font-size: 16px; letter-spacing: -.015em; }
 .install progress { flex: 1; min-width: 30px; height: 9px; accent-color: var(--teal); }
 footer { margin-top: 6px; font-size: 12px; }
 @media (max-width: 350px) { main { padding-inline: 14px; } }
+
+.log-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; font-size: 12px; }

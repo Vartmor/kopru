@@ -19,7 +19,7 @@ Başka hiçbir uygulamanın trafiğine dokunmaz; sistem ayarlarını değiştirm
 
 ## Kurulum
 
-1. [Kopru.exe dosyasını indir](https://github.com/Vartmor/kopru/releases/download/v0.4.0/Kopru.exe) ve çalıştır.
+1. [Kopru.exe dosyasını indir](https://github.com/Vartmor/kopru/releases/download/v0.5.0/Kopru.exe) ve çalıştır.
 2. Windows SmartScreen uyarısı çıkarsa **Ek bilgi → Yine de çalıştır** seçeneğini kullan.
 3. Discord kurulu değilse **Discord’u kur** düğmesine bas. Köprü yaklaşık
    160 MB boyutundaki resmî Discord kurulum dosyasını indirir ve çalıştırır.
@@ -42,7 +42,7 @@ kalması için Köprü açık olmalı.**
 
 **Bağlantı → Test et**, DNS çözümlemesini, Discord API erişimini ve
 güncelleme sunucusunu ayrı ayrı gösterir. Sorun olduğunda veya UDP yedeği
-kullanıldığında sağlayıcı sonuçları **Kayıtlar** bölümüne yazılır. Sertifika
+kullanıldığında sağlayıcı sonuçları **Kayıtlar** bölümüne yazılır. **Kayıtları kopyala** son bağlantı ve güncelleme olaylarını panoya alır. Sertifika
 hatalarında okunabiliyorsa sertifikayı verenin adı da kayda düşer.
 
 ## Bilinen sınırlar
