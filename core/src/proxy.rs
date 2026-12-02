@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 use crate::desync;
 use crate::doh::{Doh, NxDomain};
@@ -20,6 +20,9 @@ use crate::doh::{Doh, NxDomain};
 pub const DEFAULT_PORT: u16 = 47911;
 const MAX_RECORD: usize = 5 + 16384 + 2048;
 const LOG_CAP: usize = 200;
+const TCP_TIMEOUT: Duration = Duration::from_secs(3);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
+const HELLO_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Serialize)]
 pub struct LogLine {
@@ -128,7 +131,7 @@ impl Proxy {
             http_connect_handshake(&mut client).await?
         };
 
-        let upstream = match self.connect(&target).await {
+        let (upstream, remaining) = match self.connect(&target).await {
             Ok(s) => s,
             Err(e) => {
                 if e.is::<NxDomain>() {
@@ -152,10 +155,15 @@ impl Proxy {
             client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         }
         self.stats.last_ok.store(now_ms(), Ordering::Relaxed);
-        self.relay(client, upstream, &target, leftover).await
+        let result = self.relay(client, upstream, remaining, &target, leftover).await;
+        if let Err(error) = &result {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            self.stats.log("warn", format!("{target}: {error:#}"));
+        }
+        result
     }
 
-    async fn connect(&self, t: &Target) -> Result<TcpStream> {
+    async fn connect(&self, t: &Target) -> Result<(TcpStream, std::vec::IntoIter<SocketAddr>)> {
         let ips: Vec<IpAddr> = match &t.host {
             Host::Ip(ip) => vec![*ip],
             Host::Name(n) if n.eq_ignore_ascii_case("localhost") => vec![Ipv4Addr::LOCALHOST.into()],
@@ -173,21 +181,20 @@ impl Proxy {
                 }
             },
         };
-        let mut last = anyhow!("adres yok");
-        for ip in ips.iter().take(4) {
-            match timeout(Duration::from_secs(6), TcpStream::connect(SocketAddr::new(*ip, t.port))).await {
-                Ok(Ok(s)) => {
-                    s.set_nodelay(true)?;
-                    return Ok(s);
-                }
-                Ok(Err(e)) => last = anyhow!("{ip}: {e}"),
-                Err(_) => last = anyhow!("{ip}: zaman aşımı"),
-            }
-        }
-        Err(last)
+        let mut addrs = ips.into_iter().take(5)
+            .map(|ip| SocketAddr::new(ip, t.port)).collect::<Vec<_>>().into_iter();
+        let stream = connect_next(&mut addrs, TCP_TIMEOUT).await?;
+        Ok((stream, addrs))
     }
 
-    async fn relay(&self, mut client: TcpStream, mut up: TcpStream, t: &Target, mut buf: Vec<u8>) -> Result<()> {
+    async fn relay(
+        &self,
+        mut client: TcpStream,
+        mut up: TcpStream,
+        remaining: std::vec::IntoIter<SocketAddr>,
+        t: &Target,
+        mut buf: Vec<u8>,
+    ) -> Result<()> {
         // İstemcinin ilk verisini al (TLS'te istemci önce konuşur).
         if buf.is_empty() {
             let mut tmp = vec![0u8; 16 * 1024];
@@ -198,7 +205,20 @@ impl Proxy {
                 Err(_) => {} // sunucu önce konuşan bir protokol: dokunmadan aktar
             }
         }
+        // TCP ilk TLS başlığını birden fazla okumaya bölebilir.
+        if buf.first() == Some(&0x16) {
+            let mut header = [0; 5];
+            while buf.len() < 5 {
+                let missing = 5 - buf.len();
+                let n = timeout(Duration::from_secs(5), client.read(&mut header[..missing])).await??;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&header[..n]);
+            }
+        }
         let mut split_at = None;
+        let mut replayable = false;
         let desync_off = std::env::var_os("KOPRU_NO_DESYNC").is_some();
         if desync_off {
             // yalnızca hata ayıklama: DoH var, bölme yok
@@ -219,6 +239,8 @@ impl Proxy {
                 let (mut out, sni) = desync::desync_client_hello(&buf);
                 if out.len() > buf.len() {
                     split_at = desync::tls_record_len(&out);
+                    let hello_len = u32::from_be_bytes([0, buf[6], buf[7], buf[8]]) as usize;
+                    replayable = rest.is_empty() && hello_len + 9 == rec_len;
                 }
                 self.stats.log("debug", format!("{t} SNI={sni:?} {} bayt", out.len()));
                 out.extend_from_slice(&rest);
@@ -228,16 +250,85 @@ impl Proxy {
             desync::host_spell(&mut buf);
         }
         if let Some(split_at) = split_at {
-            let (first_record, remaining) = buf.split_at(split_at);
-            up.write_all(first_record).await?;
-            // Even with TCP_NODELAY, a single write can carry both TLS records.
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            up.write_all(remaining).await?;
+            if replayable {
+                up = handshake_upstream(up, remaining, &buf, split_at).await?;
+            } else {
+                write_split_hello(&mut up, &buf, split_at).await?;
+            }
         } else if !buf.is_empty() {
             up.write_all(&buf).await?;
         }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
         Ok(())
+    }
+}
+
+async fn connect_next(
+    addrs: &mut std::vec::IntoIter<SocketAddr>,
+    per_address: Duration,
+) -> Result<TcpStream> {
+    let mut last = anyhow!("adres yok");
+    for addr in addrs {
+        match timeout(per_address, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                stream.set_nodelay(true)?;
+                return Ok(stream);
+            }
+            Ok(Err(error)) => last = anyhow!("{addr}: {error}"),
+            Err(_) => last = anyhow!("{addr}: zaman aşımı"),
+        }
+    }
+    Err(last)
+}
+
+async fn write_split_hello(up: &mut TcpStream, buffer: &[u8], split_at: usize) -> Result<()> {
+    let (first, rest) = buffer.split_at(split_at);
+    up.write_all(first).await?;
+    // Kayıtları tek bir TCP yazmasında birleştirme.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    up.write_all(rest).await?;
+    Ok(())
+}
+
+async fn handshake_upstream(
+    mut up: TcpStream,
+    mut remaining: std::vec::IntoIter<SocketAddr>,
+    hello: &[u8],
+    split_at: usize,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + HELLO_TIMEOUT;
+    loop {
+        let addr = up.peer_addr()?;
+        let wait = if remaining.len() == 0 {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            HELLO_RETRY_AFTER.min(deadline.saturating_duration_since(Instant::now()))
+        };
+        let result = timeout(wait, async {
+            write_split_hello(&mut up, hello, split_at).await?;
+            match up.peek(&mut [0]).await? {
+                0 => bail!("TLS yanıtı gelmeden bağlantı kapandı"),
+                _ => anyhow::Ok(()),
+            }
+        }).await;
+        let error = match result {
+            Ok(Ok(())) => return Ok(up),
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "TLS sunucusundan ilk yanıt alınamadı".into(),
+        };
+        // Yalnızca ilk ClientHello yeniden gönderilebilir. Sunucu yanıtı
+        // istemciye ulaştığında ya da başka veri varsa aynı bağlantıda kalırız.
+        if remaining.len() == 0 || Instant::now() >= deadline {
+            bail!("{addr}: {error}");
+        }
+        up = match timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            connect_next(&mut remaining, HELLO_RETRY_AFTER),
+        ).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(next)) => bail!("{addr}: {error}; yedek adres: {next:#}"),
+            Err(_) => bail!("{addr}: {error}; yedek adres zaman aşımı"),
+        };
     }
 }
 
@@ -339,4 +430,34 @@ async fn http_connect_handshake(c: &mut TcpStream) -> Result<(Target, Vec<u8>)> 
         Err(_) => Host::Name(host.to_string()),
     };
     Ok((Target { host, port }, buf[end..].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn silent_tls_peer_is_retried_without_consuming_response() {
+        let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let responding = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let first = TcpStream::connect(silent.local_addr().unwrap()).await.unwrap();
+        let others = vec![responding.local_addr().unwrap()].into_iter();
+        let hello = b"firstsecond";
+        let verify = async {
+            let (mut stalled, _) = silent.accept().await.unwrap();
+            let mut sent = [0; 11];
+            stalled.read_exact(&mut sent).await.unwrap();
+            assert_eq!(&sent, hello);
+            let (mut working, _) = timeout(Duration::from_secs(5), responding.accept())
+                .await.unwrap().unwrap();
+            working.read_exact(&mut sent).await.unwrap();
+            assert_eq!(&sent, hello);
+            working.write_all(b"response").await.unwrap();
+        };
+
+        let (reply, ()) = tokio::join!(handshake_upstream(first, others, hello, 5), verify);
+        let mut response = [0; 8];
+        reply.unwrap().read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"response");
+    }
 }

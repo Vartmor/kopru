@@ -2,7 +2,7 @@
 //!
 //! Discord bir Electron uygulaması: `--proxy-server=socks5://...` ile
 //! başlatılınca tüm web/gateway trafiği köprüden geçer. Güncelleyici bu
-//! ayarı görmediği için ona `HTTPS_PROXY` ortam değişkeni verilir.
+//! ayarı görmediği için HTTP ve HTTPS proxy değişkenleri de verilir.
 //! Ses (UDP) proxy'den geçmez; doğrudan gider, engellenmiyor.
 
 use std::path::{Path, PathBuf};
@@ -125,12 +125,27 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
+#[cfg(any(windows, test))]
+fn current_windows_exe(root: &Path, exe: &str) -> Option<PathBuf> {
+    std::fs::read_dir(root).ok()?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        let name = path.file_name()?.to_str()?;
+        let version: Vec<u64> = name.strip_prefix("app-")?.split('.')
+            .map(str::parse).collect::<Result<_, _>>().ok()?;
+        if version.len() < 3 || path.join(".dead").exists() {
+            return None;
+        }
+        let path = path.join(exe);
+        path.is_file().then_some((version, path))
+    }).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, path)| path)
+}
+
 /// Discord'u köprüyle başlatır. Zaten açıksa Discord kendi tek-kopya
 /// kilidiyle var olan pencereyi öne getirir.
 pub fn launch(inst: &Install, port: u16) -> Result<()> {
     let arg = proxy_arg(port);
     let hp = http_proxy(port);
-    let mut cmd = match &inst.launcher {
+    let cmd = match &inst.launcher {
         Launcher::Exec(p) => {
             let mut c = Command::new(p);
             c.arg(&arg);
@@ -139,6 +154,8 @@ pub fn launch(inst: &Install, port: u16) -> Result<()> {
         Launcher::Flatpak(id) => {
             let mut c = Command::new("flatpak");
             c.arg("run")
+                .arg(format!("--env=HTTP_PROXY={hp}"))
+                .arg(format!("--env=http_proxy={hp}"))
                 .arg(format!("--env=HTTPS_PROXY={hp}"))
                 .arg(format!("--env=https_proxy={hp}"))
                 .arg("--env=NO_PROXY=localhost,127.0.0.1")
@@ -147,21 +164,50 @@ pub fn launch(inst: &Install, port: u16) -> Result<()> {
             c
         }
         Launcher::Squirrel { update, exe } => {
+            #[cfg(windows)]
+            if let Some(path) = update.parent().and_then(|root| current_windows_exe(root, exe)) {
+                let mut command = Command::new(&path);
+                command.arg(&arg);
+                if let Some(dir) = path.parent() {
+                    command.current_dir(dir);
+                }
+                return launch_command(command, port, &inst.kind);
+            }
             let mut c = Command::new(update);
             c.arg("--processStart").arg(exe).arg("--process-start-args").arg(&arg);
             c
         }
     };
-    cmd.env("HTTPS_PROXY", &hp)
-        .env("https_proxy", &hp)
-        .env("NO_PROXY", "localhost,127.0.0.1")
-        .env("no_proxy", "localhost,127.0.0.1")
-        .stdin(Stdio::null())
+    launch_command(cmd, port, &inst.kind)
+}
+
+fn launch_command(mut cmd: Command, port: u16, kind: &str) -> Result<()> {
+    configure_proxy_env(&mut cmd, port);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     detach(&mut cmd);
-    cmd.spawn().with_context(|| format!("Discord başlatılamadı ({})", inst.kind))?;
+    cmd.spawn().with_context(|| format!("Discord başlatılamadı ({kind})"))?;
     Ok(())
+}
+
+pub(crate) fn configure_proxy_env(cmd: &mut Command, port: u16) {
+    let proxy = http_proxy(port);
+    cmd.env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("https_proxy", &proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1")
+        .env("no_proxy", "localhost,127.0.0.1");
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_update_channel() -> &'static str {
+    match find().map(|install| install.launcher) {
+        Some(Launcher::Squirrel { exe: "DiscordPTB.exe", .. }) => "ptb",
+        Some(Launcher::Squirrel { exe: "DiscordCanary.exe", .. }) => "canary",
+        _ => "stable",
+    }
 }
 
 #[cfg(unix)]
@@ -261,5 +307,29 @@ pub fn close() -> Result<usize> {
             bail!("Discord kapatılamadı");
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_executable_uses_latest_complete_version() {
+        let root = std::env::temp_dir().join(format!("kopru-discord-test-{}", std::process::id()));
+        let exe = "Discord.exe";
+        for version in ["1.0.9", "1.0.10", "1.0.11", "1.0.12"] {
+            let dir = root.join(format!("app-{version}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            if version != "1.0.12" {
+                std::fs::write(dir.join(exe), []).unwrap();
+            }
+            if version == "1.0.11" {
+                std::fs::write(dir.join(".dead"), []).unwrap();
+            }
+        }
+        let selected = current_windows_exe(&root, exe);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(selected, Some(root.join("app-1.0.10").join(exe)));
     }
 }

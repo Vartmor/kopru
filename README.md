@@ -36,8 +36,8 @@ pencere açılmazsa Microsoft'un "WebView2 Runtime" paketini kur.
 
 ### Linux
 
-- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.3.0_amd64.deb`
-- **Diğer dağıtımlar:** `Kopru_0.3.0_amd64.AppImage` dosyasını çalıştırılabilir
+- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.4.0_amd64.deb`
+- **Diğer dağıtımlar:** `Kopru_0.4.0_amd64.AppImage` dosyasını çalıştırılabilir
   yap (`chmod +x`) ve aç.
 
 Discord'un paket, Flatpak, Snap ya da tar.gz sürümü desteklenir. Discord'u
@@ -46,7 +46,7 @@ uygulama menüsüne Köprü üzerinden açılan bir **Discord** kısayolu ekleni
 
 ## Kullanım
 
-Köprü'yü aç: Discord kapalıysa köprüyle başlatılır. Pencereyi kapatınca
+Köprü’yü açınca, otomatik başlatma açıksa önce bağlantı sınanır. Test geçerse Discord başlatılır. Pencereyi kapatınca
 Köprü tepside (saatin yanında) çalışmaya devam eder. **Discord'un bağlı
 kalması için Köprü açık olmalı.**
 
@@ -58,7 +58,7 @@ kalması için Köprü açık olmalı.**
 | Köprüden çıkınca Discord'u da kapat | Köprü olmadan Discord bağlanamayacağı için ikisini birlikte kapatır. |
 
 **Bağlantı testi** düğmesi DNS'in ve Discord sunucularına erişimin çalışıp
-çalışmadığını gösterir. Sorun olduğunda veya UDP yedeği kullanıldığında
+çalışmadığını gösterir. Windows’ta güncelleme manifesti ve paket sunucusu da sınanır. Sorun olduğunda veya UDP yedeği kullanıldığında
 sağlayıcıların sonuçlarını da gösterir. Sertifika hatalarında, okunabiliyorsa
 sertifikayı verenin adı görünür. **Kayıtlar** bölümünden bu satırları
 paylaşabilirsin.

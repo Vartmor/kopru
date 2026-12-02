@@ -86,7 +86,7 @@ async fn install_inner(port: u16, progress: &InstallProgress) -> Result<()> {
 
     progress.set(|s| s.phase = "installing");
     let f = file.clone();
-    tokio::task::spawn_blocking(move || install_file(&f)).await??;
+    tokio::task::spawn_blocking(move || install_file(&f, port)).await??;
     let _ = tokio::fs::remove_file(&file).await;
 
     if crate::discord::find().is_none() {
@@ -124,10 +124,12 @@ async fn download(port: u16, dest: &Path, progress: &InstallProgress) -> Result<
 }
 
 #[cfg(windows)]
-fn install_file(setup: &Path) -> Result<()> {
+fn install_file(setup: &Path, port: u16) -> Result<()> {
     // Squirrel kurulumu kullanıcı klasörüne kurar, yönetici izni istemez.
     // Bitince Discord'u (köprüsüz) kendisi açar; uygulama onu köprüyle yeniden başlatır.
-    let status = std::process::Command::new(setup).status().context("kurulum başlatılamadı")?;
+    let mut command = std::process::Command::new(setup);
+    crate::discord::configure_proxy_env(&mut command, port);
+    let status = command.status().context("kurulum başlatılamadı")?;
     if !status.success() {
         bail!("Discord kurulumu başarısız oldu ({status})");
     }
@@ -135,7 +137,7 @@ fn install_file(setup: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn install_file(tarball: &Path) -> Result<()> {
+fn install_file(tarball: &Path, _port: u16) -> Result<()> {
     let dir = linux_install_dir().context("kurulum klasörü bulunamadı")?;
     std::fs::create_dir_all(&dir)?;
     let old = dir.join("Discord");

@@ -36,6 +36,9 @@ struct Shared {
     settings_path: PathBuf,
     discord: Mutex<DiscordState>,
     install: InstallProgress,
+    action: tokio::sync::Mutex<()>,
+    test: tokio::sync::Mutex<()>,
+    report: Mutex<Option<TestReport>>,
 }
 
 impl Shared {
@@ -47,16 +50,18 @@ impl Shared {
 #[derive(Serialize)]
 struct Status {
     version: &'static str,
+    windows: bool,
     port: u16,
-    active: u64,
     total: u64,
     failed: u64,
-    last_ok: u64,
     doh: &'static str,
     discord: DiscordState,
     settings: Settings,
     start_with_system: bool,
     install: InstallState,
+    working: bool,
+    checking: bool,
+    report: Option<TestReport>,
     log: Vec<LogLine>,
 }
 
@@ -70,16 +75,18 @@ fn get_status(s: State<'_, Shared>) -> Status {
     let st = &s.proxy.stats;
     Status {
         version: env!("CARGO_PKG_VERSION"),
+        windows: cfg!(windows),
         port: s.proxy.port,
-        active: st.active.load(Relaxed),
         total: st.total.load(Relaxed),
         failed: st.failed.load(Relaxed),
-        last_ok: st.last_ok.load(Relaxed),
         doh: s.proxy.doh.provider_name(),
         discord: s.discord.lock().unwrap().clone(),
         settings: s.settings.lock().unwrap().clone(),
         start_with_system: autostart::is_enabled(),
         install: s.install.get(),
+        working: s.action.try_lock().is_err(),
+        checking: s.test.try_lock().is_err(),
+        report: s.report.lock().unwrap().clone(),
         log: st.recent_log(60),
     }
 }
@@ -87,7 +94,7 @@ fn get_status(s: State<'_, Shared>) -> Status {
 fn launch_discord(s: &Shared) -> Result<(), String> {
     let inst = discord::find().ok_or("Discord kurulu değil. Paneldeki “Discord'u indir ve kur” düğmesini kullan.")?;
     discord::launch(&inst, s.proxy.port).map_err(|e| format!("{e:#}"))?;
-    s.log("info", format!("{} köprüyle başlatıldı", inst.kind));
+    s.log("info", format!("{} başlatma isteği köprü üzerinden gönderildi", inst.kind));
     Ok(())
 }
 
@@ -108,16 +115,15 @@ fn restart_discord_blocking(s: &Shared) -> Result<(), String> {
 /// köprü kapanmış/çökmüş demektir. Chromium ulaşamadığı proxy'yi birkaç
 /// dakika "kötü" sayıp denemeyi bıraktığı için Discord takılı kalabilir:
 /// kısa süre içinde hiç bağlantı gelmezse yeniden başlatılır.
-fn recover_stale_discord(s: &Shared) {
+async fn recover_stale_discord(app: AppHandle) {
     use std::sync::atomic::Ordering::Relaxed;
-    std::thread::sleep(STALE_WAIT);
+    tokio::time::sleep(STALE_WAIT).await;
+    let s = app.state::<Shared>();
     let auto_fix = s.settings.lock().unwrap().auto_fix;
-    let st = refresh_discord_state(s);
+    let st = s.discord.lock().unwrap().clone();
     if auto_fix && st.running && st.proxied && s.proxy.stats.total.load(Relaxed) == 0 {
-        s.log("warn", "Discord önceki köprüye takılı kalmış; yeniden başlatılıyor");
-        if let Err(e) = restart_discord_blocking(s) {
-            s.log("error", e);
-        }
+        s.log("warn", "Discord önceki köprüde kalmış olabilir");
+        launch_from_background(app.clone(), true).await;
     }
 }
 
@@ -127,34 +133,64 @@ fn refresh_discord_state(s: &Shared) -> DiscordState {
     st
 }
 
-#[tauri::command]
-async fn open_discord(app: AppHandle) -> Result<(), String> {
+async fn require_connection(s: &Shared) -> Result<(), String> {
+    let report = check_connection(s).await?;
+    if report.ok() {
+        return Ok(());
+    }
+    Err(report.error.unwrap_or_else(|| "Bağlantı testi başarısız".into()))
+}
+
+async fn start_after_check(app: &AppHandle, restart: bool) -> Result<(), String> {
+    require_connection(&app.state::<Shared>()).await?;
+    start_blocking(app.clone(), restart).await
+}
+
+async fn start_blocking(app: AppHandle, restart: bool) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let s = app.state::<Shared>();
-        launch_discord(&s)?;
+        let result = if restart { restart_discord_blocking(&s) } else { launch_discord(&s) };
         refresh_discord_state(&s);
-        Ok(())
+        result
     })
     .await
     .map_err(err)?
+}
+
+async fn launch_checked(app: &AppHandle, restart: bool) -> Result<(), String> {
+    let s = app.state::<Shared>();
+    let _action = s.action.try_lock().map_err(|_| "Discord işlemi sürüyor")?;
+    start_after_check(app, restart).await
+}
+
+async fn launch_from_background(app: AppHandle, restart: bool) {
+    if let Err(error) = launch_checked(&app, restart).await {
+        app.state::<Shared>().log("warn", format!("Discord açılmadı: {error}"));
+        show_main(&app);
+    }
+}
+
+fn launch_from_tray(app: AppHandle, restart: bool) {
+    tauri::async_runtime::spawn(launch_from_background(app, restart));
+}
+
+#[tauri::command]
+async fn open_discord(app: AppHandle) -> Result<(), String> {
+    launch_checked(&app, false).await
 }
 
 #[tauri::command]
 async fn restart_discord(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let s = app.state::<Shared>();
-        let r = restart_discord_blocking(&s);
-        refresh_discord_state(&s);
-        r
-    })
-    .await
-    .map_err(err)?
+    launch_checked(&app, true).await
 }
 
 #[tauri::command]
 async fn close_discord(app: AppHandle) -> Result<(), String> {
+    let s = app.state::<Shared>();
+    let _action = s.action.try_lock().map_err(|_| "Discord işlemi sürüyor")?;
+    let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let s = app.state::<Shared>();
+        let s = handle.state::<Shared>();
         let r = discord::close().map_err(|e| format!("{e:#}"));
         if matches!(r, Ok(n) if n > 0) {
             s.log("info", "Discord kapatıldı");
@@ -170,9 +206,8 @@ async fn close_discord(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn install_discord(app: AppHandle) -> Result<(), String> {
     let s = app.state::<Shared>();
-    if s.install.busy() {
-        return Err("Kurulum zaten sürüyor".into());
-    }
+    let _action = s.action.try_lock().map_err(|_| "Discord işlemi sürüyor")?;
+    require_connection(&s).await?;
     s.log("info", "Discord köprü üzerinden indiriliyor");
     if let Err(e) = install::install(s.proxy.port, &s.install).await {
         let msg = format!("Discord kurulamadı: {e:#}");
@@ -184,35 +219,40 @@ async fn install_discord(app: AppHandle) -> Result<(), String> {
     if let Err(e) = shortcut::write_discord_entry() {
         s.log("warn", format!("Menü kısayolu eklenemedi: {e:#}"));
     }
-    // Windows kurulumu Discord'u köprüsüz açar; köprüyle yeniden başlatılır.
-    let a = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let s = a.state::<Shared>();
-        let r = restart_discord_blocking(&s);
-        refresh_discord_state(&s);
-        r
-    })
-    .await
-    .map_err(err)?
+    start_after_check(&app, true).await
 }
 
 #[tauri::command]
 async fn run_test(app: AppHandle) -> Result<TestReport, String> {
-    let proxy = app.state::<Shared>().proxy.clone();
-    let r = self_test(&proxy).await;
-    let s = app.state::<Shared>();
-    match (&r.error, r.https_ok) {
-        (_, true) => s.log("info", format!("Test başarılı: Discord API {} ms", r.https_ms)),
-        (Some(e), false) => s.log("error", format!("Test başarısız: {e}")),
-        (None, false) => s.log("error", "Test başarısız"),
+    check_connection(&app.state::<Shared>()).await
+}
+
+async fn check_connection(s: &Shared) -> Result<TestReport, String> {
+    let _test = s.test.lock().await;
+    let report = match self_test(&s.proxy).await {
+        Ok(report) => report,
+        Err(error) => {
+            *s.report.lock().unwrap() = None;
+            s.log("error", format!("Bağlantı testi başlatılamadı: {error:#}"));
+            return Err(format!("Bağlantı testi başlatılamadı: {error:#}"));
+        }
+    };
+    if report.ok() {
+        let updates = report.updates.as_ref().map_or(String::new(), |c| format!(" · güncelleme {} ms", c.ms));
+        s.log("info", format!("Test başarılı: Discord API {} ms{updates}", report.gateway.ms));
+    } else if let Some(error) = &report.error {
+        for line in error.lines() {
+            s.log("error", line);
+        }
     }
-    for provider in &r.providers {
+    for provider in &report.providers {
         s.log(
             if provider.ok { "info" } else { "warn" },
             format!("DNS {} · {} ms · {}", provider.name, provider.ms, provider.detail),
         );
     }
-    Ok(r)
+    *s.report.lock().unwrap() = Some(report.clone());
+    Ok(report)
 }
 
 #[tauri::command]
@@ -262,8 +302,7 @@ async fn watch_discord(app: AppHandle) {
             .await;
         let Ok(st) = st else { continue };
         let s = app.state::<Shared>();
-        // Kurulum sürerken Windows kurulumu Discord'u köprüsüz açar; karışma.
-        let auto_fix = s.settings.lock().unwrap().auto_fix && !s.install.busy();
+        let auto_fix = s.settings.lock().unwrap().auto_fix && s.action.try_lock().is_ok();
 
         if st.running && st.proxied {
             // Köprüyle açıldı: önceki düzeltmeler başarılı sayılır.
@@ -277,13 +316,8 @@ async fn watch_discord(app: AppHandle) {
                 if fixes.len() < AUTO_FIX_MAX {
                     fixes.push_back(Instant::now());
                     s.log("warn", "Discord köprüsüz açılmış; köprüyle yeniden başlatılıyor");
-                    let a = app.clone();
-                    let r = tauri::async_runtime::spawn_blocking(move || {
-                        restart_discord_blocking(&a.state::<Shared>())
-                    })
-                    .await;
-                    if let Ok(Err(e)) = r {
-                        s.log("error", e);
+                    if let Err(error) = launch_checked(&app, true).await {
+                        s.log("warn", format!("Otomatik yeniden başlatma yapılmadı: {error}"));
                     }
                     unproxied_since = None;
                 } else if !gave_up {
@@ -321,22 +355,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             let app = app.clone();
             match event.id.as_ref() {
                 "show" => show_main(&app),
-                "open" => {
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let s = app.state::<Shared>();
-                        if let Err(e) = launch_discord(&s) {
-                            s.log("error", e);
-                        }
-                    });
-                }
-                "restart" => {
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let s = app.state::<Shared>();
-                        if let Err(e) = restart_discord_blocking(&s) {
-                            s.log("error", e);
-                        }
-                    });
-                }
+                "open" => launch_from_tray(app, false),
+                "restart" => launch_from_tray(app, true),
                 "quit" => quit(app),
                 _ => {}
             }
@@ -365,14 +385,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if argv.iter().any(|a| a == "--open-discord") {
-                let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let s = app.state::<Shared>();
-                    if let Err(e) = launch_discord(&s) {
-                        s.log("error", e);
-                        show_main(&app);
-                    }
-                });
+                launch_from_tray(app.clone(), false);
             } else {
                 show_main(app);
             }
@@ -401,6 +414,9 @@ fn main() {
                 settings_path,
                 discord: Mutex::new(DiscordState { installed: None, running: false, proxied: false }),
                 install: InstallProgress::default(),
+                action: Default::default(),
+                test: Default::default(),
+                report: Default::default(),
             });
 
             build_tray(app)?;
@@ -409,22 +425,19 @@ fn main() {
             }
 
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let s = handle.state::<Shared>();
-                let st = refresh_discord_state(&s);
+            tauri::async_runtime::spawn(async move {
+                let probe = handle.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    refresh_discord_state(&probe.state::<Shared>())
+                }).await;
+                let Ok(st) = result else { return };
                 if st.installed.is_none() {
-                    // Kurulum düğmesini görsün
-                    s.log("info", "Discord kurulu değil");
+                    handle.state::<Shared>().log("info", "Discord kurulu değil");
                     show_main(&handle);
-                } else if (launch_on_start || open_flag) && !st.running {
-                    if let Err(e) = launch_discord(&s) {
-                        s.log("error", e);
-                    }
+                } else if open_flag || (launch_on_start && !st.running) {
+                    launch_from_background(handle, st.running && !st.proxied).await;
                 } else if st.running && st.proxied {
-                    if open_flag {
-                        let _ = launch_discord(&s); // pencereyi öne getirir
-                    }
-                    recover_stale_discord(&s);
+                    recover_stale_discord(handle).await;
                 }
             });
             tauri::async_runtime::spawn(watch_discord(app.handle().clone()));

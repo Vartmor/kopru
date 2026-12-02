@@ -1,5 +1,5 @@
 //! Arayüzsüz köprü: test ve hata ayıklama için.
-//! Kullanım: kopru-proxy [port] [--test | --dns | --issuer ip:port | --install | --state]
+//! Kullanım: kopru-proxy [port] [--test | --test-windows | --dns | --issuer ip:port | --install | --state]
 
 use kopru_core::{
     init_crypto,
@@ -62,10 +62,15 @@ async fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    if args.iter().any(|a| a == "--test") {
-        let r = self_test(&proxy).await;
+    let windows_test = args.iter().any(|a| a == "--test-windows");
+    if windows_test || args.iter().any(|a| a == "--test") {
+        let r = if windows_test {
+            kopru_core::self_test_for(&proxy, Some("stable")).await?
+        } else {
+            self_test(&proxy).await?
+        };
         println!("{}", serde_json::to_string_pretty(&r)?);
-        std::process::exit(if r.https_ok { 0 } else { 1 });
+        std::process::exit(if r.ok() { 0 } else { 1 });
     }
     println!("socks5://127.0.0.1:{0}  http://127.0.0.1:{0}", proxy.port);
     tokio::signal::ctrl_c().await?;
