@@ -3,6 +3,8 @@
 
 mod autostart;
 mod settings;
+#[cfg(not(windows))]
+mod shortcut;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -10,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kopru_core::discord::{self, DiscordState};
+use kopru_core::install::{self, InstallProgress, InstallState};
 use kopru_core::proxy::{LogLine, Proxy, DEFAULT_PORT};
 use kopru_core::{init_crypto, self_test, TestReport};
 use serde::Serialize;
@@ -19,8 +22,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 /// Köprüsüz açılan Discord'un düzeltilmeden önce ne kadar beklendiği.
-const AUTO_FIX_GRACE: Duration = Duration::from_secs(8);
-/// Döngüye girmemek için: bu süre içinde en fazla bu kadar otomatik düzeltme.
+const AUTO_FIX_GRACE: Duration = Duration::from_secs(4);
+/// Döngüye girmemek için: bu süre içinde art arda en fazla bu kadar başarısız
+/// otomatik düzeltme (Discord köprüyle açılınca sayaç sıfırlanır).
 const AUTO_FIX_WINDOW: Duration = Duration::from_secs(600);
 const AUTO_FIX_MAX: usize = 2;
 /// Açılışta, eski köprüye takılı Discord'dan bağlantı beklenen süre.
@@ -31,6 +35,7 @@ struct Shared {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
     discord: Mutex<DiscordState>,
+    install: InstallProgress,
 }
 
 impl Shared {
@@ -51,6 +56,7 @@ struct Status {
     discord: DiscordState,
     settings: Settings,
     start_with_system: bool,
+    install: InstallState,
     log: Vec<LogLine>,
 }
 
@@ -73,12 +79,13 @@ fn get_status(s: State<'_, Shared>) -> Status {
         discord: s.discord.lock().unwrap().clone(),
         settings: s.settings.lock().unwrap().clone(),
         start_with_system: autostart::is_enabled(),
+        install: s.install.get(),
         log: st.recent_log(60),
     }
 }
 
 fn launch_discord(s: &Shared) -> Result<(), String> {
-    let inst = discord::find().ok_or("Discord bulunamadı. Önce Discord'u kur.")?;
+    let inst = discord::find().ok_or("Discord kurulu değil. Paneldeki “Discord'u indir ve kur” düğmesini kullan.")?;
     discord::launch(&inst, s.proxy.port).map_err(|e| format!("{e:#}"))?;
     s.log("info", format!("{} köprüyle başlatıldı", inst.kind));
     Ok(())
@@ -159,6 +166,36 @@ async fn close_discord(app: AppHandle) -> Result<(), String> {
     .map_err(err)?
 }
 
+/// Discord'u köprü üzerinden indirip kurar, sonra köprüyle açar.
+#[tauri::command]
+async fn install_discord(app: AppHandle) -> Result<(), String> {
+    let s = app.state::<Shared>();
+    if s.install.busy() {
+        return Err("Kurulum zaten sürüyor".into());
+    }
+    s.log("info", "Discord köprü üzerinden indiriliyor");
+    if let Err(e) = install::install(s.proxy.port, &s.install).await {
+        let msg = format!("Discord kurulamadı: {e:#}");
+        s.log("error", msg.clone());
+        return Err(msg);
+    }
+    s.log("info", "Discord kuruldu");
+    #[cfg(not(windows))]
+    if let Err(e) = shortcut::write_discord_entry() {
+        s.log("warn", format!("Menü kısayolu eklenemedi: {e:#}"));
+    }
+    // Windows kurulumu Discord'u köprüsüz açar; köprüyle yeniden başlatılır.
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = a.state::<Shared>();
+        let r = restart_discord_blocking(&s);
+        refresh_discord_state(&s);
+        r
+    })
+    .await
+    .map_err(err)?
+}
+
 #[tauri::command]
 async fn run_test(app: AppHandle) -> Result<TestReport, String> {
     let proxy = app.state::<Shared>().proxy.clone();
@@ -219,8 +256,14 @@ async fn watch_discord(app: AppHandle) {
             .await;
         let Ok(st) = st else { continue };
         let s = app.state::<Shared>();
-        let auto_fix = s.settings.lock().unwrap().auto_fix;
+        // Kurulum sürerken Windows kurulumu Discord'u köprüsüz açar; karışma.
+        let auto_fix = s.settings.lock().unwrap().auto_fix && !s.install.busy();
 
+        if st.running && st.proxied {
+            // Köprüyle açıldı: önceki düzeltmeler başarılı sayılır.
+            fixes.clear();
+            gave_up = false;
+        }
         if st.running && !st.proxied && auto_fix {
             let since = *unproxied_since.get_or_insert_with(Instant::now);
             fixes.retain(|t| t.elapsed() < AUTO_FIX_WINDOW);
@@ -308,16 +351,33 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
     init_crypto();
-    let tray_mode = std::env::args().any(|a| a == "--tray");
+    let args: Vec<String> = std::env::args().collect();
+    // --open-discord: menüdeki "Discord" kısayolu; paneli açmadan Discord'u köprüyle açar.
+    let open_flag = args.iter().any(|a| a == "--open-discord");
+    let tray_mode = open_flag || args.iter().any(|a| a == "--tray");
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|a| a == "--open-discord") {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let s = app.state::<Shared>();
+                    if let Err(e) = launch_discord(&s) {
+                        s.log("error", e);
+                        show_main(&app);
+                    }
+                });
+            } else {
+                show_main(app);
+            }
+        }))
         .invoke_handler(tauri::generate_handler![
             get_status,
             open_discord,
             restart_discord,
             close_discord,
             run_test,
+            install_discord,
             set_setting,
             quit_app
         ])
@@ -334,6 +394,7 @@ fn main() {
                 settings: Mutex::new(settings),
                 settings_path,
                 discord: Mutex::new(DiscordState { installed: None, running: false, proxied: false }),
+                install: InstallProgress::default(),
             });
 
             build_tray(app)?;
@@ -345,11 +406,18 @@ fn main() {
             tauri::async_runtime::spawn_blocking(move || {
                 let s = handle.state::<Shared>();
                 let st = refresh_discord_state(&s);
-                if launch_on_start && !st.running {
+                if st.installed.is_none() {
+                    // Kurulum düğmesini görsün
+                    s.log("info", "Discord kurulu değil");
+                    show_main(&handle);
+                } else if (launch_on_start || open_flag) && !st.running {
                     if let Err(e) = launch_discord(&s) {
                         s.log("error", e);
                     }
                 } else if st.running && st.proxied {
+                    if open_flag {
+                        let _ = launch_discord(&s); // pencereyi öne getirir
+                    }
                     recover_stale_discord(&s);
                 }
             });

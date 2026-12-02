@@ -5,7 +5,7 @@
 use anyhow::Result;
 
 /// Çalışan programın kalıcı yolu (AppImage'da geçici bağlama noktası değil).
-fn exe_path() -> Result<std::path::PathBuf> {
+pub fn exe_path() -> Result<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("APPIMAGE") {
         return Ok(p.into());
     }

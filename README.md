@@ -18,23 +18,30 @@ Başka hiçbir uygulamanın trafiğine dokunmaz; sistem ayarlarını değiştirm
 
 ## Kurulum
 
+Bilgisayarında Discord yoksa sorun değil: Köprü'yü açınca **Discord'u indir ve
+kur** düğmesi çıkar. Köprü, Discord'un resmi kurulum dosyasını engele takılmadan
+kendi köprüsü üzerinden indirir, kurar ve köprüyle açar (Windows'ta yaklaşık
+160 MB; Linux'ta 5 MB, asıl uygulama ilk açılışta iner).
+
 ### Windows
 
 1. `Kopru.exe` dosyasını istediğin bir klasöre koy ve çalıştır.
 2. "Windows bilgisayarınızı korudu" uyarısı çıkarsa:
    **Ek bilgi → Yine de çalıştır** (uygulama imzalı değil).
-3. Discord kurulu olmalı (discord.com'daki normal kurulum).
+3. Discord kurulu değilse panelden **Discord'u indir ve kur**'a bas.
 
 Windows 10/11'de hazır gelen WebView2 kullanılır; çok eski bir Windows 10'da
 pencere açılmazsa Microsoft'un "WebView2 Runtime" paketini kur.
 
 ### Linux
 
-- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.1.0_amd64.deb`
-- **Diğer dağıtımlar:** `Kopru_0.1.0_amd64.AppImage` dosyasını çalıştırılabilir
+- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.2.0_amd64.deb`
+- **Diğer dağıtımlar:** `Kopru_0.2.0_amd64.AppImage` dosyasını çalıştırılabilir
   yap (`chmod +x`) ve aç.
 
-Discord'un paket, Flatpak, Snap ya da tar.gz sürümü desteklenir.
+Discord'un paket, Flatpak, Snap ya da tar.gz sürümü desteklenir. Discord'u
+Köprü kurarsa `~/.local/share/kopru` altına (root gerekmeden) kurulur ve
+uygulama menüsüne Köprü üzerinden açılan bir **Discord** kısayolu eklenir.
 
 ## Kullanım
 

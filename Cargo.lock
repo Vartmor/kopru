@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "kopru"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "kopru-core",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "kopru-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "reqwest",

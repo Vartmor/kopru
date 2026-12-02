@@ -87,6 +87,10 @@ pub fn find() -> Option<Install> {
                 });
             }
         }
+        // Köprü'nün kendisinin kurduğu tar.gz sürümü
+        if let Some(p) = crate::install::linux_launcher().filter(|p| is_executable(p)) {
+            return Some(Install { kind: "Discord".into(), launcher: Launcher::Exec(p) });
+        }
         for p in [
             PathBuf::from("/opt/discord/Discord"),
             PathBuf::from("/opt/Discord/Discord"),

@@ -24,15 +24,29 @@ function showMessage(text) {
   m.hidden = !text;
 }
 
+function mb(bytes) {
+  return (bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0);
+}
+
 function render(s) {
   const d = s.discord;
+  const ins = s.install;
+  const installing = ins.phase === "downloading" || ins.phase === "installing";
   let state, title, detail, label;
-  if (!d.installed) {
-    state = "missing";
-    title = "Discord bulunamadı";
-    detail = "Önce Discord'u kur, sonra “Yeniden dene”ye bas.";
-    label = "Yeniden dene";
+  if (installing) {
+    state = "busy";
+    title = ins.phase === "downloading" ? "Discord indiriliyor" : "Discord kuruluyor";
+    detail = ins.phase === "downloading"
+      ? "Resmi kurulum dosyası köprü üzerinden indiriliyor."
+      : "Birazdan Discord köprüyle açılacak.";
+    label = "Lütfen bekle…";
     primaryAction = null;
+  } else if (!d.installed) {
+    state = "missing";
+    title = "Discord kurulu değil";
+    detail = "Köprü, Discord'u engele takılmadan resmi sitesinden indirip kurabilir.";
+    label = "Discord'u indir ve kur";
+    primaryAction = "install_discord";
   } else if (d.running && d.proxied) {
     state = "ok";
     title = "Discord köprüyle çalışıyor";
@@ -56,12 +70,25 @@ function render(s) {
     primaryAction = "open_discord";
   }
 
+  const box = $("install");
+  box.hidden = !installing;
+  if (installing) {
+    const bar = $("install-bar");
+    if (ins.phase === "downloading" && ins.total > 0) {
+      bar.value = Math.floor((ins.downloaded / ins.total) * 100);
+      $("install-text").textContent = `${mb(ins.downloaded)} / ${mb(ins.total)} MB`;
+    } else {
+      bar.removeAttribute("value"); // belirsiz ilerleme
+      $("install-text").textContent = ins.phase === "downloading" ? `${mb(ins.downloaded)} MB` : "Kuruluyor…";
+    }
+  }
+
   $("status").dataset.state = state;
   $("status-title").textContent = title;
   $("status-detail").textContent = detail;
   if (!busy) {
     $("primary").textContent = label;
-    $("primary").disabled = false;
+    $("primary").disabled = installing;
   }
   $("close").disabled = busy || !d.running;
   $("test").disabled = busy;
@@ -117,9 +144,22 @@ async function run(cmd, workingLabel) {
   }
 }
 
+const WORKING = {
+  restart_discord: "Yeniden başlatılıyor…",
+  install_discord: "İndirme başlıyor…",
+  open_discord: "Açılıyor…",
+};
+
 $("primary").addEventListener("click", () => {
   if (!primaryAction) return refresh();
-  run(primaryAction, primaryAction === "restart_discord" ? "Yeniden başlatılıyor…" : "Açılıyor…");
+  if (primaryAction === "install_discord") {
+    // Uzun sürer: düğmeyi kilitleme, durum ekranı ilerlemeyi gösterir.
+    showMessage("");
+    invoke("install_discord").catch((e) => showMessage(String(e))).finally(refresh);
+    setTimeout(refresh, 300);
+    return;
+  }
+  run(primaryAction, WORKING[primaryAction]);
 });
 
 $("close").addEventListener("click", () => run("close_discord", "Kapatılıyor…"));

@@ -1,5 +1,5 @@
 //! Arayüzsüz köprü: test ve hata ayıklama için.
-//! Kullanım: kopru-proxy [port] [--test]
+//! Kullanım: kopru-proxy [port] [--test | --install | --state]
 
 use kopru_core::{init_crypto, proxy::{Proxy, DEFAULT_PORT}, self_test};
 
@@ -14,6 +14,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let proxy = Proxy::start(port).await?;
+    if args.iter().any(|a| a == "--install") {
+        let progress = std::sync::Arc::new(kopru_core::install::InstallProgress::default());
+        let p2 = progress.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let s = p2.get();
+                eprintln!("{} {}/{}", s.phase, s.downloaded, s.total);
+            }
+        });
+        let r = kopru_core::install::install(proxy.port, &progress).await;
+        println!("{}", serde_json::to_string(&progress.get())?);
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--test") {
         let r = self_test(&proxy).await;
         println!("{}", serde_json::to_string_pretty(&r)?);

@@ -1,6 +1,7 @@
 pub mod desync;
 pub mod discord;
 pub mod doh;
+pub mod install;
 pub mod proxy;
 
 use std::time::{Duration, Instant};
