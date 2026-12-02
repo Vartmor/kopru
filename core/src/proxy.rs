@@ -1,0 +1,332 @@
+//! Yerel proxy: aynı port üzerinde SOCKS5 ve HTTP CONNECT konuşur.
+//! Hedef adları DoH ile çözer, istemcinin ilk TLS kaydını bölerek gönderir,
+//! sonra trafiği iki yönlü aktarır. Yalnızca 127.0.0.1'e bağlanır.
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use crate::desync;
+use crate::doh::{Doh, NxDomain};
+
+pub const DEFAULT_PORT: u16 = 47911;
+const MAX_RECORD: usize = 5 + 16384 + 2048;
+const LOG_CAP: usize = 200;
+
+#[derive(Clone, Serialize)]
+pub struct LogLine {
+    /// Unix zamanı, milisaniye
+    pub ts: u64,
+    pub level: &'static str,
+    pub msg: String,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub total: AtomicU64,
+    pub active: AtomicU64,
+    pub failed: AtomicU64,
+    /// Son başarılı bağlantı zamanı (Unix ms), 0 = hiç
+    pub last_ok: AtomicU64,
+    log: Mutex<VecDeque<LogLine>>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+impl Stats {
+    pub fn log(&self, level: &'static str, msg: impl Into<String>) {
+        let line = LogLine { ts: now_ms(), level, msg: msg.into() };
+        if std::env::var_os("KOPRU_DEBUG").is_some() || level != "debug" {
+            eprintln!("[{}] {}", line.level, line.msg);
+        }
+        if level == "debug" {
+            return;
+        }
+        let mut log = self.log.lock().unwrap();
+        if log.len() >= LOG_CAP {
+            log.pop_front();
+        }
+        log.push_back(line);
+    }
+
+    pub fn recent_log(&self, n: usize) -> Vec<LogLine> {
+        let log = self.log.lock().unwrap();
+        log.iter().rev().take(n).rev().cloned().collect()
+    }
+}
+
+pub struct Proxy {
+    pub port: u16,
+    pub doh: Arc<Doh>,
+    pub stats: Arc<Stats>,
+}
+
+impl Proxy {
+    /// `port`'tan başlayarak boş bir yerel port bulur ve dinlemeye başlar.
+    pub async fn start(port: u16) -> Result<Arc<Proxy>> {
+        let mut last = None;
+        for p in port..port.saturating_add(20) {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, p)).await {
+                Ok(listener) => {
+                    let proxy = Arc::new(Proxy {
+                        port: p,
+                        doh: Arc::new(Doh::new()?),
+                        stats: Arc::new(Stats::default()),
+                    });
+                    proxy.stats.log("info", format!("Köprü 127.0.0.1:{p} üzerinde dinliyor"));
+                    let me = proxy.clone();
+                    tokio::spawn(async move { me.accept_loop(listener).await });
+                    return Ok(proxy);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(anyhow!("boş port bulunamadı: {:?}", last))
+    }
+
+    async fn accept_loop(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            match listener.accept().await {
+                Ok((sock, _)) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        me.stats.total.fetch_add(1, Ordering::Relaxed);
+                        me.stats.active.fetch_add(1, Ordering::Relaxed);
+                        let _ = me.handle(sock).await;
+                        me.stats.active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+                Err(e) => {
+                    self.stats.log("error", format!("accept hatası: {e}"));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+
+    async fn handle(&self, mut client: TcpStream) -> Result<()> {
+        client.set_nodelay(true)?;
+        let mut first = [0u8; 1];
+        let n = timeout(Duration::from_secs(15), client.peek(&mut first)).await??;
+        if n == 0 {
+            return Ok(());
+        }
+        let socks = first[0] == 0x05;
+        let (target, leftover) = if socks {
+            (socks5_handshake(&mut client).await?, Vec::new())
+        } else {
+            http_connect_handshake(&mut client).await?
+        };
+
+        let upstream = match self.connect(&target).await {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is::<NxDomain>() {
+                    // Discord'un bağlantı yoklamaları bilerek olmayan adlar sorar
+                    self.stats.log("debug", format!("{target}: {e}"));
+                } else {
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    self.stats.log("error", format!("{target} bağlanamadı: {e:#}"));
+                }
+                let _ = if socks {
+                    client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await
+                } else {
+                    client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await
+                };
+                return Err(e);
+            }
+        };
+        if socks {
+            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        } else {
+            client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+        }
+        self.stats.last_ok.store(now_ms(), Ordering::Relaxed);
+        self.relay(client, upstream, &target, leftover).await
+    }
+
+    async fn connect(&self, t: &Target) -> Result<TcpStream> {
+        let ips: Vec<IpAddr> = match &t.host {
+            Host::Ip(ip) => vec![*ip],
+            Host::Name(n) if n.eq_ignore_ascii_case("localhost") => vec![Ipv4Addr::LOCALHOST.into()],
+            Host::Name(n) => match self.doh.resolve(n).await {
+                Ok(ips) => ips,
+                Err(e) if e.is::<NxDomain>() => return Err(e),
+                Err(e) => {
+                    // DoH tamamen erişilemezse son çare sistem DNS'i
+                    self.stats.log("warn", format!("DoH ile çözülemedi ({n}): {e:#}"));
+                    tokio::net::lookup_host((n.as_str(), t.port))
+                        .await
+                        .context("sistem DNS'i de çözemedi")?
+                        .map(|a| a.ip())
+                        .collect()
+                }
+            },
+        };
+        let mut last = anyhow!("adres yok");
+        for ip in ips.iter().take(4) {
+            match timeout(Duration::from_secs(6), TcpStream::connect(SocketAddr::new(*ip, t.port))).await {
+                Ok(Ok(s)) => {
+                    s.set_nodelay(true)?;
+                    return Ok(s);
+                }
+                Ok(Err(e)) => last = anyhow!("{ip}: {e}"),
+                Err(_) => last = anyhow!("{ip}: zaman aşımı"),
+            }
+        }
+        Err(last)
+    }
+
+    async fn relay(&self, mut client: TcpStream, mut up: TcpStream, t: &Target, mut buf: Vec<u8>) -> Result<()> {
+        // İstemcinin ilk verisini al (TLS'te istemci önce konuşur).
+        if buf.is_empty() {
+            let mut tmp = vec![0u8; 16 * 1024];
+            match timeout(Duration::from_secs(5), client.read(&mut tmp)).await {
+                Ok(Ok(0)) => return Ok(()),
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {} // sunucu önce konuşan bir protokol: dokunmadan aktar
+            }
+        }
+        let desync_off = std::env::var_os("KOPRU_NO_DESYNC").is_some();
+        if desync_off {
+            // yalnızca hata ayıklama: DoH var, bölme yok
+        } else if let Some(rec_len) = desync::tls_record_len(&buf) {
+            // ClientHello birden fazla okumaya bölünmüş olabilir: kaydın tamamını topla
+            if rec_len <= MAX_RECORD {
+                let mut tmp = vec![0u8; 16 * 1024];
+                while buf.len() < rec_len {
+                    let n = timeout(Duration::from_secs(5), client.read(&mut tmp)).await??;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if buf.len() >= rec_len {
+                let rest = buf.split_off(rec_len);
+                let (mut out, sni) = desync::desync_client_hello(&buf);
+                self.stats.log("debug", format!("{t} SNI={sni:?} {} bayt", out.len()));
+                out.extend_from_slice(&rest);
+                buf = out;
+            }
+        } else if !buf.is_empty() {
+            desync::host_spell(&mut buf);
+        }
+        if !buf.is_empty() {
+            up.write_all(&buf).await?;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+        Ok(())
+    }
+}
+
+enum Host {
+    Name(String),
+    Ip(IpAddr),
+}
+
+struct Target {
+    host: Host,
+    port: u16,
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            Host::Name(n) => write!(f, "{n}:{}", self.port),
+            Host::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]:{}", self.port),
+            Host::Ip(ip) => write!(f, "{ip}:{}", self.port),
+        }
+    }
+}
+
+async fn socks5_handshake(c: &mut TcpStream) -> Result<Target> {
+    let mut h = [0u8; 2];
+    c.read_exact(&mut h).await?;
+    let mut methods = vec![0u8; h[1] as usize];
+    c.read_exact(&mut methods).await?;
+    if !methods.contains(&0) {
+        c.write_all(&[5, 0xFF]).await?;
+        bail!("SOCKS5: kimlik doğrulamasız yöntem yok");
+    }
+    c.write_all(&[5, 0]).await?;
+
+    let mut req = [0u8; 4];
+    c.read_exact(&mut req).await?;
+    if req[1] != 1 {
+        // yalnızca CONNECT; UDP ASSOCIATE / BIND desteklenmiyor
+        c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        bail!("SOCKS5: desteklenmeyen komut {}", req[1]);
+    }
+    let host = match req[3] {
+        1 => {
+            let mut a = [0u8; 4];
+            c.read_exact(&mut a).await?;
+            Host::Ip(IpAddr::V4(Ipv4Addr::from(a)))
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            c.read_exact(&mut l).await?;
+            let mut name = vec![0u8; l[0] as usize];
+            c.read_exact(&mut name).await?;
+            Host::Name(String::from_utf8(name).context("SOCKS5: geçersiz alan adı")?)
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            c.read_exact(&mut a).await?;
+            Host::Ip(IpAddr::V6(Ipv6Addr::from(a)))
+        }
+        t => bail!("SOCKS5: bilinmeyen adres tipi {t}"),
+    };
+    let mut p = [0u8; 2];
+    c.read_exact(&mut p).await?;
+    Ok(Target { host, port: u16::from_be_bytes(p) })
+}
+
+/// "CONNECT host:port HTTP/1.1" isteğini okur. Başlıklardan sonra gelmiş
+/// veri varsa onu da döndürür.
+async fn http_connect_handshake(c: &mut TcpStream) -> Result<(Target, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let end = loop {
+        let n = timeout(Duration::from_secs(10), c.read(&mut tmp)).await??;
+        if n == 0 {
+            bail!("HTTP: bağlantı erken kapandı");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            bail!("HTTP: başlık çok uzun");
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let line = head.lines().next().unwrap_or_default();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let authority = parts.next().unwrap_or_default();
+    if !method.eq_ignore_ascii_case("CONNECT") {
+        c.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n").await?;
+        bail!("HTTP: yalnızca CONNECT destekleniyor ({method})");
+    }
+    let (host, port) = authority.rsplit_once(':').context("HTTP: port yok")?;
+    let port: u16 = port.parse().context("HTTP: geçersiz port")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = match host.parse::<IpAddr>() {
+        Ok(ip) => Host::Ip(ip),
+        Err(_) => Host::Name(host.to_string()),
+    };
+    Ok((Target { host, port }, buf[end..].to_vec()))
+}

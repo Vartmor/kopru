@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Köprü</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header class="top">
+      <img src="icon.png" alt="" class="logo">
+      <div>
+        <h1>Köprü</h1>
+        <p class="muted">Discord için DPI atlatma</p>
+      </div>
+    </header>
+
+    <section class="card status" id="status" data-state="loading">
+      <div class="status-row">
+        <span class="dot" aria-hidden="true"></span>
+        <div>
+          <h2 id="status-title">Yükleniyor…</h2>
+          <p id="status-detail" class="muted"></p>
+        </div>
+      </div>
+      <button id="primary" class="btn primary" disabled>…</button>
+      <div class="row">
+        <button id="test" class="btn">Bağlantı testi</button>
+        <button id="close" class="btn">Discord'u kapat</button>
+      </div>
+      <p id="test-result" class="test" hidden></p>
+      <p id="message" class="message" role="alert" hidden></p>
+    </section>
+
+    <section class="card">
+      <h3>Ayarlar</h3>
+      <label class="toggle"><input type="checkbox" data-key="launch_on_start"><span>Köprü açılınca Discord'u başlat</span></label>
+      <label class="toggle"><input type="checkbox" data-key="start_with_system"><span>Bilgisayar açılınca Köprü'yü başlat</span></label>
+      <label class="toggle"><input type="checkbox" data-key="auto_fix"><span>Köprüsüz açılan Discord'u otomatik düzelt</span></label>
+      <label class="toggle"><input type="checkbox" data-key="close_discord_on_exit"><span>Köprüden çıkınca Discord'u da kapat</span></label>
+    </section>
+
+    <details class="card log">
+      <summary>Kayıtlar <span id="stats" class="muted"></span></summary>
+      <pre id="log"></pre>
+    </details>
+
+    <footer>
+      <span id="footer-info" class="muted"></span>
+      <button id="quit" class="btn link">Çıkış</button>
+    </footer>
+    <p class="hint muted">Pencereyi kapatınca Köprü tepside çalışmaya devam eder. Discord'un bağlı kalması için Köprü açık olmalı.</p>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

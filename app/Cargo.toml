@@ -1,0 +1,26 @@
+[package]
+name = "kopru"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Köprü: Discord için DPI atlatma"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+kopru-core = { path = "../core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[features]
+default = ["custom-protocol"]
+# Ön yüzü uygulamanın içine gömer (geliştirme sunucusu kullanılmıyor).
+custom-protocol = ["tauri/custom-protocol"]
