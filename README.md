@@ -1,7 +1,7 @@
 # Köprü
 
 Discord'u, DPI engelini aşan yerel bir köprü (proxy) üzerinden açan küçük bir
-masaüstü uygulaması. Windows ve Linux'ta çalışır, **yönetici izni istemez**.
+Windows 10 ve 11 (x64) masaüstü uygulaması. **Yönetici izni istemez**.
 
 ## Nasıl çalışır?
 
@@ -19,49 +19,31 @@ Başka hiçbir uygulamanın trafiğine dokunmaz; sistem ayarlarını değiştirm
 
 ## Kurulum
 
-Bilgisayarında Discord yoksa sorun değil: Köprü'yü açınca **Discord'u indir ve
-kur** düğmesi çıkar. Köprü, Discord'un resmi kurulum dosyasını engele takılmadan
-kendi köprüsü üzerinden indirir, kurar ve köprüyle açar (Windows'ta yaklaşık
-160 MB; Linux'ta 5 MB, asıl uygulama ilk açılışta iner).
+1. [Kopru.exe dosyasını indir](https://github.com/Vartmor/kopru/releases/download/v0.4.0/Kopru.exe) ve çalıştır.
+2. Windows SmartScreen uyarısı çıkarsa **Ek bilgi → Yine de çalıştır** seçeneğini kullan.
+3. Discord kurulu değilse **Discord’u kur** düğmesine bas. Köprü yaklaşık
+   160 MB boyutundaki resmî Discord kurulum dosyasını indirir ve çalıştırır.
 
-### Windows
-
-1. `Kopru.exe` dosyasını istediğin bir klasöre koy ve çalıştır.
-2. "Windows bilgisayarınızı korudu" uyarısı çıkarsa:
-   **Ek bilgi → Yine de çalıştır** (uygulama imzalı değil).
-3. Discord kurulu değilse panelden **Discord'u indir ve kur**'a bas.
-
-Windows 10/11'de hazır gelen WebView2 kullanılır; çok eski bir Windows 10'da
-pencere açılmazsa Microsoft'un "WebView2 Runtime" paketini kur.
-
-### Linux
-
-- **Debian / Ubuntu / Mint:** `sudo apt install ./Kopru_0.4.0_amd64.deb`
-- **Diğer dağıtımlar:** `Kopru_0.4.0_amd64.AppImage` dosyasını çalıştırılabilir
-  yap (`chmod +x`) ve aç.
-
-Discord'un paket, Flatpak, Snap ya da tar.gz sürümü desteklenir. Discord'u
-Köprü kurarsa `~/.local/share/kopru` altına (root gerekmeden) kurulur ve
-uygulama menüsüne Köprü üzerinden açılan bir **Discord** kısayolu eklenir.
+Köprü, arayüzü göstermek için Windows’un Microsoft Edge WebView2 çalışma
+ortamını kullanır.
 
 ## Kullanım
 
-Köprü’yü açınca, otomatik başlatma açıksa önce bağlantı sınanır. Test geçerse Discord başlatılır. Pencereyi kapatınca
-Köprü tepside (saatin yanında) çalışmaya devam eder. **Discord'un bağlı
+Otomatik başlatma açıksa Köprü önce bağlantıyı sınar. Test geçerse Discord
+başlatılır. Pencereyi kapatınca Köprü tepside (saatin yanında) çalışmaya devam eder. **Discord'un bağlı
 kalması için Köprü açık olmalı.**
 
 | Ayar | Ne yapar |
 |---|---|
-| Köprü açılınca Discord'u başlat | Köprü açıldığında Discord kapalıysa açar. |
-| Bilgisayar açılınca Köprü'yü başlat | Oturum açınca Köprü tepside başlar (Discord'u da açar). |
+| Köprü açılınca Discord’u başlat | Discord kapalıysa bağlantıyı sınar ve başarılıysa açar. |
+| Bilgisayarla birlikte Köprü’yü aç | Windows oturumu açılınca Köprü tepside başlar. |
 | Köprüsüz açılan Discord'u otomatik düzelt | Discord kendi kısayolundan açılırsa birkaç saniye içinde köprüyle yeniden başlatır. |
-| Köprüden çıkınca Discord'u da kapat | Köprü olmadan Discord bağlanamayacağı için ikisini birlikte kapatır. |
+| Köprüden çıkarken Discord’u kapat | Tepsiden çıkış yapınca Discord da kapanır. |
 
-**Bağlantı testi** düğmesi DNS'in ve Discord sunucularına erişimin çalışıp
-çalışmadığını gösterir. Windows’ta güncelleme manifesti ve paket sunucusu da sınanır. Sorun olduğunda veya UDP yedeği kullanıldığında
-sağlayıcıların sonuçlarını da gösterir. Sertifika hatalarında, okunabiliyorsa
-sertifikayı verenin adı görünür. **Kayıtlar** bölümünden bu satırları
-paylaşabilirsin.
+**Bağlantı → Test et**, DNS çözümlemesini, Discord API erişimini ve
+güncelleme sunucusunu ayrı ayrı gösterir. Sorun olduğunda veya UDP yedeği
+kullanıldığında sağlayıcı sonuçları **Kayıtlar** bölümüne yazılır. Sertifika
+hatalarında okunabiliyorsa sertifikayı verenin adı da kayda düşer.
 
 ## Bilinen sınırlar
 
@@ -71,16 +53,20 @@ paylaşabilirsin.
 
 ## Derleme (geliştiriciler için)
 
-```bash
+Windows’ta bağımlılıkları kurup taşınabilir uygulamayı derle.
+
+```powershell
 npm install
-npx tauri build                  # Linux: .deb + AppImage
-./scripts/build-windows.sh       # Linux'tan Windows .exe (cargo-xwin)
-cargo test -p kopru-core         # çekirdek testleri
-cargo run -p kopru-core --bin kopru-proxy -- --test   # arayüzsüz köprü testi
+npm run build
 ```
 
-Linux'ta derlemek için: `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`,
-`librsvg2-dev`. Windows çapraz derleme için: `rustup target add
-x86_64-pc-windows-msvc`, `cargo install cargo-xwin`, `clang` ve `llvm`
-paketleri (cargo-xwin, Microsoft'un MSVC CRT ve Windows SDK dosyalarını
-indirir; bunlar Microsoft'un lisansına tabidir).
+Çıktı `target/release/kopru.exe` dosyasıdır. Bir Linux geliştirme
+ortamından Windows x64 için çapraz derlemek üzere `cargo-xwin`, `clang`
+ve `llvm` kurup aşağıdaki komutları çalıştır.
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+./scripts/build-windows.sh
+```
+
+Çekirdek testleri `cargo test --locked -p kopru-core` ile çalıştırılır.

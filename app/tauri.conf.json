@@ -27,8 +27,7 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["deb", "appimage"],
+    "active": false,
     "category": "Utility",
     "shortDescription": "Discord için DPI atlatma köprüsü",
     "longDescription": "Discord'u yerel bir köprü (proxy) üzerinden açar: alan adlarını DNS-over-HTTPS ile çözer ve TLS el sıkışmasını bölerek DPI engelini aşar. Yönetici izni gerektirmez.",
@@ -38,11 +37,6 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "linux": {
-      "deb": {
-        "depends": ["libayatana-appindicator3-1"]
-      }
-    }
+    ]
   }
 }
