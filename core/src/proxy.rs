@@ -198,6 +198,7 @@ impl Proxy {
                 Err(_) => {} // sunucu önce konuşan bir protokol: dokunmadan aktar
             }
         }
+        let mut split_at = None;
         let desync_off = std::env::var_os("KOPRU_NO_DESYNC").is_some();
         if desync_off {
             // yalnızca hata ayıklama: DoH var, bölme yok
@@ -216,6 +217,9 @@ impl Proxy {
             if buf.len() >= rec_len {
                 let rest = buf.split_off(rec_len);
                 let (mut out, sni) = desync::desync_client_hello(&buf);
+                if out.len() > buf.len() {
+                    split_at = desync::tls_record_len(&out);
+                }
                 self.stats.log("debug", format!("{t} SNI={sni:?} {} bayt", out.len()));
                 out.extend_from_slice(&rest);
                 buf = out;
@@ -223,7 +227,13 @@ impl Proxy {
         } else if !buf.is_empty() {
             desync::host_spell(&mut buf);
         }
-        if !buf.is_empty() {
+        if let Some(split_at) = split_at {
+            let (first_record, remaining) = buf.split_at(split_at);
+            up.write_all(first_record).await?;
+            // Even with TCP_NODELAY, a single write can carry both TLS records.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            up.write_all(remaining).await?;
+        } else if !buf.is_empty() {
             up.write_all(&buf).await?;
         }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
